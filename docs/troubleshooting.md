@@ -160,8 +160,9 @@ The agent check Morpheus created is still in the instance's check group, or the 
 
 A machine created before `health_check` existed gets no check unless the provider runs with `HEALTH_CHECK_DEFAULT=true`: its Machine Request still holds the Machine Class as it was then. See [Machines created before the switch](configuration.md#machines-created-before-the-switch).
 
-Otherwise, look for the provider's warning in its log:
+Otherwise, look at the provider's log. Each pass ends with one line, *"synced Morpheus health checks"*, counting the provisioned machines it saw, how many have checks enabled, how many it checked, and how many it skipped for having no address, not running, or failing. No such line means the pass did not finish; the warning before it says why:
 
+- *"Morpheus rejected the provider's credentials"* — every Morpheus call failed with HTTP 401, so the pass stopped. The same credentials provision and remove VMs, so those fail too. Replace `MORPHEUS_TOKEN`, or switch to `MORPHEUS_USERNAME` and `MORPHEUS_PASSWORD`, which the provider renews by itself.
 - *"Morpheus does not know the machine's address"* — the VM has no QEMU guest agent, so its address in Morpheus is `0.0.0.0`. Add `siderolabs/qemu-guest-agent` to the cluster in Omni.
 - *"Morpheus has no check group for the instance"* — the socket check exists and runs, but nothing ties it to the instance's Health.
 
