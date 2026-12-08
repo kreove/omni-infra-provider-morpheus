@@ -54,6 +54,9 @@ type Provisioner struct {
 	// healthCheckDefault applies to machines whose provider data does not set
 	// health_check.
 	healthCheckDefault bool
+
+	// clusterApps groups each cluster's machines into a Morpheus App.
+	clusterApps bool
 }
 
 // SetHealthCheckDefault sets whether machines whose provider data does not set

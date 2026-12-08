@@ -20,6 +20,7 @@ A community infrastructure provider that lets [Sidero Omni](https://docs.siderol
 - Every Morpheus object addressable by name or by numeric ID
 - Talos config delivered over HTTP from the provider, bypassing Morpheus's cloud-init templating
 - Optional VM Health in Morpheus without the Morpheus agent, from a check the appliance runs against the Talos API
+- Optional Morpheus App per cluster, with control plane and worker tiers and a cluster-wide Health
 - Docker Compose and Kubernetes deployment examples
 - API-token or username/password authentication to Morpheus
 
