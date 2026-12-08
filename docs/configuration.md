@@ -94,6 +94,7 @@ plan:
 | `cores` | int | no | `0` | Core count override; `0` uses the plan |
 | `memory` | int | no | `0` | RAM override in MiB; `0` uses the plan |
 | `disk_size` | int | no | `0` | Boot disk override in GiB; `0` uses the plan |
+| `health_check` | bool | no | `false` | Report each VM's Health in Morpheus with a check the appliance runs — see [Health in Morpheus](#health-in-morpheus) |
 
 A `ref` is:
 
@@ -179,6 +180,29 @@ Morpheus sizes an instance from its **service plan**. A plan may be fixed (`2 CP
 - Set, they are sent as `servicePlanOptions` (`maxCores`, `maxMemory`) and a root volume size.
 
 **Overrides only take effect on a plan that permits custom sizing.** On a fixed plan Morpheus ignores them, and the VM comes up at the plan's size. If you want the Machine Class to control sizing, point `plan` at a custom-sizing plan.
+
+### Health in Morpheus
+
+Morpheus gives every VM it provisions a check group with one agent check in it, and the instance's **Health** is that group's health. Only the Morpheus agent can run the check, and Talos cannot run the agent, so without help every Talos VM shows Health as Unknown. Status and the CPU, memory and storage gauges are not affected — Morpheus reads those from the hypervisor.
+
+Set `health_check: true` and the provider gives each machine a check the appliance runs itself:
+
+- a **socket check** named `<machine> talos-apid`, opening a TCP connection to the Talos API (`50000`) once a minute — apid answers from early boot, maintenance mode included, so this says the OS is up, not that Kubernetes is;
+- made the **only** check in the instance's check group. The agent check is taken out of the group, not deleted. While it stays in, Health stays Unknown whatever else is beside it.
+
+Incidents and severity match the agent check it replaces, so a machine that stops answering raises a critical incident — including a reboot during a Talos upgrade, if it outlasts the recheck. The check follows the machine's address if it changes and is deleted when the machine is deprovisioned.
+
+**It needs the QEMU guest agent.** A socket check needs an address, and Morpheus learns a VM's address from the QEMU guest agent; without it every Talos VM reports `0.0.0.0`. Add the `siderolabs/qemu-guest-agent` extension to the cluster in Omni — it is a cluster setting, not a Machine Class one:
+
+```yaml
+kind: Cluster
+systemExtensions:
+  - siderolabs/qemu-guest-agent
+```
+
+Provisioning waits up to ten minutes after a VM is created for its address to appear. If it does not, the machine finishes provisioning without a health check and the provider logs a warning naming the extension.
+
+Without the guest agent, Morpheus also holds a *VM Guest Agent Not Responding* alarm open on every Talos VM, and while it is open Health shows Warning even with a passing check. Installing the agent has been seen to clear it, but not on every VM — see [Troubleshooting](troubleshooting.md#health-stays-warning).
 
 ### Finding IDs
 

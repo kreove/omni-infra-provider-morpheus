@@ -79,4 +79,10 @@ type Data struct {
 	Cores    int    `yaml:"cores,omitempty"`
 	Memory   uint64 `yaml:"memory,omitempty"`
 	DiskSize int64  `yaml:"disk_size,omitempty"`
+
+	// HealthCheck gives each VM a Morpheus health check that the appliance
+	// runs itself, in place of the agent check Morpheus creates and nothing on
+	// Talos can answer. It needs Morpheus to know the VM's IP address, which
+	// takes the siderolabs/qemu-guest-agent extension on the cluster.
+	HealthCheck bool `yaml:"health_check,omitempty"`
 }

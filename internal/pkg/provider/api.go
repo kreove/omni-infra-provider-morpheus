@@ -61,6 +61,58 @@ type Instance struct {
 	// instance, so they cost nothing extra to read.
 	StatusMessage string `json:"statusMessage"`
 	ErrorMessage  string `json:"errorMessage"`
+
+	// ConnectionInfo is where Morpheus records the guest's address. On MVM it
+	// is learned from the QEMU guest agent, so it stays at the placeholder
+	// 0.0.0.0 on a Talos VM without the qemu-guest-agent extension.
+	ConnectionInfo []ConnectionInfo `json:"connectionInfo"`
+	DateCreated    time.Time        `json:"dateCreated"`
+}
+
+// ConnectionInfo is one address Morpheus reports for an instance.
+type ConnectionInfo struct {
+	IP string `json:"ip"`
+}
+
+// unknownAddress is what Morpheus reports for a guest whose address it has not
+// learned.
+const unknownAddress = "0.0.0.0"
+
+// IPAddress returns the first address Morpheus knows for the instance, or ""
+// when it knows none.
+func (i *Instance) IPAddress() string {
+	for _, info := range i.ConnectionInfo {
+		ip := strings.TrimSpace(info.IP)
+		if ip != "" && ip != unknownAddress {
+			return ip
+		}
+	}
+
+	return ""
+}
+
+// MonitoringCheck is the subset of a Morpheus monitoring check this provider
+// acts on.
+type MonitoringCheck struct {
+	ID     int                   `json:"id"`
+	Name   string                `json:"name"`
+	Config MonitoringCheckConfig `json:"config"`
+}
+
+// MonitoringCheckConfig is a socket check's target. Morpheus stores the port
+// as a string.
+type MonitoringCheckConfig struct {
+	Host string `json:"host"`
+	Port string `json:"port"`
+}
+
+// CheckGroup is a Morpheus monitoring check group. Morpheus creates one per
+// provisioned instance, and the instance's Health is the group's health.
+type CheckGroup struct {
+	ID       int       `json:"id"`
+	Name     string    `json:"name"`
+	Instance ObjectRef `json:"instance"`
+	Checks   []int     `json:"checks"`
 }
 
 // Process is one entry in an instance's provisioning history: a step such as
@@ -386,6 +438,115 @@ func (c *Client) DeleteVirtualImage(ctx context.Context, id int) error {
 	return c.do(ctx, request{
 		method: http.MethodDelete,
 		path:   "/api/virtual-images/" + itoa(id),
+	})
+}
+
+// ListChecksByName returns monitoring checks whose name matches exactly.
+//
+// Checks are filtered with phrase, which matches by substring like every
+// other Morpheus name filter, so the results are narrowed here.
+func (c *Client) ListChecksByName(ctx context.Context, name string) ([]MonitoringCheck, error) {
+	var result struct {
+		Checks []MonitoringCheck `json:"checks"`
+	}
+
+	if err := c.do(ctx, request{
+		method: http.MethodGet,
+		path:   "/api/monitoring/checks",
+		query:  url.Values{"phrase": {name}, "max": {itoa(listPageSize)}},
+		out:    &result,
+	}); err != nil {
+		return nil, err
+	}
+
+	exact := make([]MonitoringCheck, 0, 1)
+
+	for _, check := range result.Checks {
+		if check.Name == name {
+			exact = append(exact, check)
+		}
+	}
+
+	return exact, nil
+}
+
+// CreateCheck creates a monitoring check and returns it.
+func (c *Client) CreateCheck(ctx context.Context, payload map[string]any) (*MonitoringCheck, error) {
+	var result struct {
+		Check *MonitoringCheck `json:"check"`
+	}
+
+	if err := c.do(ctx, request{
+		method: http.MethodPost,
+		path:   "/api/monitoring/checks",
+		body:   map[string]any{"check": payload},
+		out:    &result,
+	}); err != nil {
+		return nil, err
+	}
+
+	if result.Check == nil {
+		return nil, fmt.Errorf("Morpheus accepted the monitoring check but returned no check")
+	}
+
+	return result.Check, nil
+}
+
+// UpdateCheck replaces a monitoring check's settings.
+//
+// The payload has to be the whole check, not just the fields that changed:
+// Morpheus resets anything left out to its default, so a config-only update
+// silently turns incidents back on.
+func (c *Client) UpdateCheck(ctx context.Context, id int, payload map[string]any) error {
+	return c.do(ctx, request{
+		method: http.MethodPut,
+		path:   "/api/monitoring/checks/" + itoa(id),
+		body:   map[string]any{"check": payload},
+	})
+}
+
+// DeleteCheck removes a monitoring check.
+func (c *Client) DeleteCheck(ctx context.Context, id int) error {
+	return c.do(ctx, request{
+		method: http.MethodDelete,
+		path:   "/api/monitoring/checks/" + itoa(id),
+	})
+}
+
+// FindCheckGroupForInstance returns the check group Morpheus created for an
+// instance, or nil if there is none.
+//
+// Groups are found by the instance's name and then matched on its ID, since
+// the name filter is a substring match and the group name is only a copy.
+func (c *Client) FindCheckGroupForInstance(ctx context.Context, instance *Instance) (*CheckGroup, error) {
+	var result struct {
+		CheckGroups []CheckGroup `json:"checkGroups"`
+	}
+
+	if err := c.do(ctx, request{
+		method: http.MethodGet,
+		path:   "/api/monitoring/groups",
+		query:  url.Values{"phrase": {instance.Name}, "max": {itoa(listPageSize)}},
+		out:    &result,
+	}); err != nil {
+		return nil, err
+	}
+
+	for i := range result.CheckGroups {
+		if result.CheckGroups[i].Instance.ID == instance.ID {
+			return &result.CheckGroups[i], nil
+		}
+	}
+
+	return nil, nil
+}
+
+// SetCheckGroupChecks replaces the membership of a check group.
+func (c *Client) SetCheckGroupChecks(ctx context.Context, id int, checks []int) error {
+	return c.do(ctx, request{
+		method: http.MethodPut,
+		path:   "/api/monitoring/groups/" + itoa(id),
+		body:   map[string]any{"checkGroup": map[string]any{"checks": checks}},
 	})
 }
 
