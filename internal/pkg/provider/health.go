@@ -11,18 +11,12 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/cosi-project/runtime/pkg/resource"
-	"github.com/cosi-project/runtime/pkg/safe"
 	"github.com/cosi-project/runtime/pkg/state"
-	"github.com/siderolabs/omni/client/api/omni/specs"
 	"github.com/siderolabs/omni/client/pkg/infra/provision"
-	"github.com/siderolabs/omni/client/pkg/omni/resources/infra"
-	"github.com/siderolabs/omni/client/pkg/omni/resources/omni"
 	"go.uber.org/zap"
 	"go.yaml.in/yaml/v4"
 
 	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/data"
-	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/meta"
 )
 
 const (
@@ -44,10 +38,6 @@ const (
 	healthCheckAddressGracePeriod = 10 * time.Minute
 
 	healthCheckSuffix = " talos-apid"
-
-	// healthCheckSyncInterval is how often provisioned machines' checks are
-	// brought up to date. Each pass costs a few Morpheus reads per machine.
-	healthCheckSyncInterval = 5 * time.Minute
 )
 
 // healthCheckName names a machine's health check. The name is how the check is
@@ -173,28 +163,6 @@ func (p *Provisioner) applyHealthCheck(ctx context.Context, logger *zap.Logger, 
 	return true, nil
 }
 
-// RunHealthCheckSync keeps provisioned machines' health checks in place until
-// ctx is done.
-//
-// st is an Omni state readable by this provider's service account. It is
-// separate from the infra provider runtime's own, which is not exposed.
-func (p *Provisioner) RunHealthCheckSync(ctx context.Context, logger *zap.Logger, st state.State) {
-	ticker := time.NewTicker(healthCheckSyncInterval)
-	defer ticker.Stop()
-
-	for {
-		if err := p.syncHealthChecks(ctx, logger, st); err != nil && ctx.Err() == nil {
-			logger.Warn("failed to sync Morpheus health checks", zap.Error(err))
-		}
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
 // syncHealthChecks makes one pass over this provider's provisioned machines,
 // applying health checks where they are enabled and Morpheus knows the
 // machine's address.
@@ -211,33 +179,15 @@ func (p *Provisioner) RunHealthCheckSync(ctx context.Context, logger *zap.Logger
 //
 // Each pass that runs to the end logs one summary line.
 func (p *Provisioner) syncHealthChecks(ctx context.Context, logger *zap.Logger, st state.State) error {
-	byProvider := state.WithLabelQuery(resource.LabelEqual(omni.LabelInfraProviderID, meta.ProviderID))
-
-	requests, err := safe.ReaderListAll[*infra.MachineRequest](ctx, st, byProvider)
+	requests, err := provisionedRequests(ctx, st)
 	if err != nil {
-		return fmt.Errorf("failed to list machine requests: %w", err)
-	}
-
-	statuses, err := safe.ReaderListAll[*infra.MachineRequestStatus](ctx, st)
-	if err != nil {
-		return fmt.Errorf("failed to list machine request statuses: %w", err)
-	}
-
-	provisioned := map[string]bool{}
-
-	for status := range statuses.All() {
-		provisioned[status.Metadata().ID()] = status.TypedSpec().Value.Stage == specs.MachineRequestStatusSpec_PROVISIONED
+		return err
 	}
 
 	var machines, enabled, applied, noAddress, notRunning, failed int
 
-	for request := range requests.All() {
+	for _, request := range requests {
 		machine := request.Metadata().ID()
-
-		// Requests still provisioning are the provisioning step's to handle.
-		if !provisioned[machine] {
-			continue
-		}
 
 		machines++
 

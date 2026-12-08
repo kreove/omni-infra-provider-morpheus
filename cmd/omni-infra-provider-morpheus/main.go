@@ -56,6 +56,7 @@ var cfg struct {
 	nocloudBindAddress     string
 	nocloudURL             string
 	healthCheckDefault     bool
+	clusterApps            bool
 }
 
 var rootCmd = &cobra.Command{
@@ -124,6 +125,7 @@ var rootCmd = &cobra.Command{
 
 		provisioner := provider.NewProvisioner(morpheusClient, nocloudServer, cfg.nocloudURL)
 		provisioner.SetHealthCheckDefault(cfg.healthCheckDefault)
+		provisioner.SetClusterApps(cfg.clusterApps)
 
 		infrastructureProvider, err := infra.NewProvider(
 			meta.ProviderID,
@@ -152,22 +154,23 @@ var rootCmd = &cobra.Command{
 			zap.String("provider_id", meta.ProviderID),
 			zap.String("morpheus_endpoint", cfg.morpheusEndpoint),
 			zap.Bool("health_check_default", cfg.healthCheckDefault),
+			zap.Bool("cluster_apps", cfg.clusterApps),
 		)
 
 		// The infra provider runtime keeps its Omni client to itself, so the
-		// health check sync gets its own, built the way the runtime builds
+		// periodic Morpheus sync gets its own, built the way the runtime builds
 		// its: the same options, identified as this provider.
 		omniClient, err := client.New(cfg.omniAPIEndpoint, append(
 			slices.Clone(clientOptions),
 			client.WithOmniClientOptions(omni.WithProviderID(meta.ProviderID)),
 		)...)
 		if err != nil {
-			return fmt.Errorf("failed to create the Omni client for health checks: %w", err)
+			return fmt.Errorf("failed to create the Omni client for the Morpheus sync: %w", err)
 		}
 
 		defer omniClient.Close() //nolint:errcheck
 
-		go provisioner.RunHealthCheckSync(cmd.Context(), logger, omniClient.Omni().State())
+		go provisioner.RunSync(cmd.Context(), logger, omniClient.Omni().State())
 
 		return infrastructureProvider.Run(
 			cmd.Context(),
@@ -423,6 +426,12 @@ func init() {
 		envBool("HEALTH_CHECK_DEFAULT"),
 		"give a Morpheus health check to machines whose provider data does not set health_check, "+
 			"which includes every machine created before the field existed (defaults to HEALTH_CHECK_DEFAULT)",
+	)
+	rootCmd.Flags().BoolVar(
+		&cfg.clusterApps,
+		"cluster-apps",
+		envBool("CLUSTER_APPS"),
+		"group each cluster's machines into a Morpheus App, with a tier per machine set (defaults to CLUSTER_APPS)",
 	)
 }
 

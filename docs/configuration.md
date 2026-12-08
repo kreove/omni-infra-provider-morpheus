@@ -20,6 +20,7 @@ The provider is configured with environment variables or the equivalent flags. F
 | `NOCLOUD_SERVER_URL` | `--nocloud-server-url` | in practice | | Base URL machines fetch their Talos config from |
 | `NOCLOUD_SERVER_BIND_ADDRESS` | `--nocloud-server-bind-address` | no | `:9080` | Address the NoCloud server listens on |
 | `HEALTH_CHECK_DEFAULT` | `--health-check-default` | no | `false` | Health check for machines whose provider data does not set `health_check` — see [Machines created before the switch](#machines-created-before-the-switch) |
+| `CLUSTER_APPS` | `--cluster-apps` | no | `false` | Group each cluster's machines into a Morpheus App — see [Cluster apps](#cluster-apps) |
 
 > [!NOTE]
 > The provider has no Image Factory setting. Omni resolves the installation medium and hands the provider a URL, so the factory — including a self-hosted or authenticated one — is configured in Omni, not here.
@@ -219,6 +220,16 @@ HEALTH_CHECK_DEFAULT=true
 A Machine Class that sets `health_check` explicitly, either way, wins over the default.
 
 Without the guest agent, Morpheus also holds a *VM Guest Agent Not Responding* alarm open on every Talos VM, and while it is open Health shows Warning even with a passing check. Installing the agent has been seen to clear it, but not on every VM — see [Troubleshooting](troubleshooting.md#health-stays-warning).
+
+### Cluster apps
+
+With `CLUSTER_APPS=true` the provider groups each cluster's machines into a Morpheus **App** named after the cluster, with one tier per machine set — `control-planes`, `workers`, and any further worker set under its own name. It is a provider-wide setting rather than a Machine Class field: grouping is a property of the cluster, and a Machine Class field would not reach machines created before it existed.
+
+Morpheus keeps a **monitoring app** beside each App, and fills it with the check groups of the App's instances. With [health checks](#health-in-morpheus) in place, that gives each cluster one Health in Morpheus, built from its nodes' checks; no further setup is needed.
+
+The Apps are kept in step by the same five-minute pass that maintains health checks: a new machine is added to its tier, a replaced or removed one is taken out, and the App of a cluster that is gone is deleted once Morpheus reports it empty. The provider touches only Apps it created, which it labels `omni-managed`; an App of the same name made by someone else is reported in the log and left alone.
+
+The cluster is worked out from the machine set's name, since that is all an infra provider can read: Omni names a cluster's sets `<cluster>-control-planes`, `<cluster>-workers` and `<cluster>-<name>`. A set that matches no cluster's control plane or worker set is left out of every App, with a warning.
 
 ### Finding IDs
 

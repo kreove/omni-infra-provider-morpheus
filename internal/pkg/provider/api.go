@@ -67,6 +67,11 @@ type Instance struct {
 	// 0.0.0.0 on a Talos VM without the qemu-guest-agent extension.
 	ConnectionInfo []ConnectionInfo `json:"connectionInfo"`
 	DateCreated    time.Time        `json:"dateCreated"`
+
+	// Group and Cloud are where the instance was provisioned. A cluster's
+	// Morpheus App is created in its machines' group.
+	Group ObjectRef `json:"group"`
+	Cloud ObjectRef `json:"cloud"`
 }
 
 // ConnectionInfo is one address Morpheus reports for an instance.
@@ -547,6 +552,143 @@ func (c *Client) SetCheckGroupChecks(ctx context.Context, id int, checks []int) 
 		method: http.MethodPut,
 		path:   "/api/monitoring/groups/" + itoa(id),
 		body:   map[string]any{"checkGroup": map[string]any{"checks": checks}},
+	})
+}
+
+// App is the subset of a Morpheus App this provider acts on.
+type App struct {
+	ID            int       `json:"id"`
+	Name          string    `json:"name"`
+	Labels        []string  `json:"labels"`
+	InstanceCount int       `json:"instanceCount"`
+	AppTiers      []AppTier `json:"appTiers"`
+}
+
+// AppTier is one tier of an App and the instances in it. Morpheus reports the
+// tiers only when a single App is fetched by ID.
+type AppTier struct {
+	Tier         ObjectRef `json:"tier"`
+	AppInstances []struct {
+		Instance ObjectRef `json:"instance"`
+	} `json:"appInstances"`
+}
+
+// Members returns the App's instances by ID, each with the name of its tier.
+func (a *App) Members() map[int]string {
+	members := map[int]string{}
+
+	for _, tier := range a.AppTiers {
+		for _, member := range tier.AppInstances {
+			members[member.Instance.ID] = tier.Tier.Name
+		}
+	}
+
+	return members
+}
+
+// ListApps returns every App.
+func (c *Client) ListApps(ctx context.Context) ([]App, error) {
+	var result struct {
+		Apps []App `json:"apps"`
+	}
+
+	if err := c.do(ctx, request{
+		method: http.MethodGet,
+		path:   "/api/apps",
+		query:  url.Values{"max": {itoa(listPageSize)}},
+		out:    &result,
+	}); err != nil {
+		return nil, err
+	}
+
+	return result.Apps, nil
+}
+
+// GetApp reads a single App by ID, tiers included.
+func (c *Client) GetApp(ctx context.Context, id int) (*App, error) {
+	var result struct {
+		App *App `json:"app"`
+	}
+
+	if err := c.do(ctx, request{
+		method: http.MethodGet,
+		path:   "/api/apps/" + itoa(id),
+		out:    &result,
+	}); err != nil {
+		return nil, err
+	}
+
+	if result.App == nil {
+		return nil, fmt.Errorf("Morpheus returned no app for ID %d", id)
+	}
+
+	return result.App, nil
+}
+
+// CreateApp creates an empty App, to which instances are then added.
+//
+// blueprintId "existing" is Morpheus's way of saying the App is built from
+// instances that already exist rather than provisioned from a blueprint.
+// Morpheus creates a monitoring app beside it and keeps that app's check
+// groups in step with the App's instances.
+func (c *Client) CreateApp(ctx context.Context, name, description string, labels []string, group, cloud int) (*App, error) {
+	var result struct {
+		App *App `json:"app"`
+	}
+
+	if err := c.do(ctx, request{
+		method: http.MethodPost,
+		path:   "/api/apps",
+		body: map[string]any{
+			"blueprintId":  "existing",
+			"name":         name,
+			"description":  description,
+			"labels":       labels,
+			"group":        map[string]any{"id": group},
+			"defaultCloud": map[string]any{"id": cloud},
+		},
+		out: &result,
+	}); err != nil {
+		return nil, err
+	}
+
+	if result.App == nil {
+		return nil, fmt.Errorf("Morpheus accepted the app but returned no app")
+	}
+
+	return result.App, nil
+}
+
+// AddAppInstance puts an existing instance into an App's tier, creating the
+// tier the first time its name is used.
+func (c *Client) AddAppInstance(ctx context.Context, appID, instanceID int, tier string) error {
+	return c.do(ctx, request{
+		method: http.MethodPost,
+		path:   "/api/apps/" + itoa(appID) + "/add-instance",
+		body:   map[string]any{"instanceId": instanceID, "tierName": tier},
+	})
+}
+
+// RemoveAppInstance takes an instance out of an App without touching the
+// instance itself.
+func (c *Client) RemoveAppInstance(ctx context.Context, appID, instanceID int) error {
+	return c.do(ctx, request{
+		method: http.MethodPost,
+		path:   "/api/apps/" + itoa(appID) + "/remove-instance",
+		body:   map[string]any{"instanceId": instanceID},
+	})
+}
+
+// DeleteApp removes an App.
+//
+// removeInstances is the dangerous part: left to its default it deletes every
+// instance in the App along with it. It is always sent off, and callers only
+// delete an App they have just seen empty.
+func (c *Client) DeleteApp(ctx context.Context, id int) error {
+	return c.do(ctx, request{
+		method: http.MethodDelete,
+		path:   "/api/apps/" + itoa(id),
+		query:  url.Values{"removeInstances": {"off"}},
 	})
 }
 

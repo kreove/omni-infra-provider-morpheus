@@ -136,6 +136,10 @@ What was exercised, against a live MVM appliance, on one machine:
 
 Machines created before the switch were found never to get a check: Omni keeps each Machine Request's copy of the Machine Class as it was at creation, and never runs a provisioning step again for a provisioned machine. Hence the periodic pass and `HEALTH_CHECK_DEFAULT`; see [Configuration](configuration.md#machines-created-before-the-switch).
 
+### 8. Cluster apps (exercised live)
+
+Against a live MVM appliance: an App created with `blueprintId: "existing"` starts empty; `add-instance` with `instanceId` and `tierName` creates the tier on first use, and repeating it for a member changes nothing; `remove-instance` takes an instance out without touching it. Morpheus created a monitoring app beside the App by itself, named the same — which is why creating one by hand fails with *"name must be unique"* — and added and removed instances' check groups as the App's membership changed. Deleting an App with `removeInstances=off` left its instances running and removed its monitoring app. The provider's own sync then created cluster-04-testing's App and its tiers, and a second pass changed nothing.
+
 ## Supported
 
 | | |
