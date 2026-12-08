@@ -182,8 +182,7 @@
     },
     "health_check": {
       "type": "boolean",
-      "default": false,
-      "description": "Optional. Report each VM's health in Morpheus with a TCP check on the Talos API port (50000), run by the appliance. Requires the siderolabs/qemu-guest-agent extension on the cluster, so Morpheus knows the VM's IP address."
+      "description": "Optional. Report each VM's health in Morpheus with a TCP check on the Talos API port (50000), run by the appliance. Leave unset to follow the provider's HEALTH_CHECK_DEFAULT. Requires the siderolabs/qemu-guest-agent extension on the cluster, so Morpheus knows the VM's IP address."
     }
   },
   "required": [

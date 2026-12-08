@@ -134,6 +134,8 @@ What was exercised, against a live MVM appliance, on one machine:
 
 `health_check` automates that. It has been unit-tested; the provider-driven path has not yet been run against a live appliance.
 
+Machines created before the switch were found never to get a check: Omni keeps each Machine Request's copy of the Machine Class as it was at creation, and never runs a provisioning step again for a provisioned machine. Hence the periodic pass and `HEALTH_CHECK_DEFAULT`; see [Configuration](configuration.md#machines-created-before-the-switch).
+
 ## Supported
 
 | | |

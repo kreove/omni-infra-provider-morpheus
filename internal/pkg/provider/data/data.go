@@ -84,5 +84,10 @@ type Data struct {
 	// runs itself, in place of the agent check Morpheus creates and nothing on
 	// Talos can answer. It needs Morpheus to know the VM's IP address, which
 	// takes the siderolabs/qemu-guest-agent extension on the cluster.
-	HealthCheck bool `yaml:"health_check,omitempty"`
+	//
+	// Unset defers to the provider's --health-check-default. Omni copies a
+	// Machine Class into each Machine Request when the request is created, so
+	// every machine created before this field existed reads as unset however
+	// the class says it now.
+	HealthCheck *bool `yaml:"health_check,omitempty"`
 }

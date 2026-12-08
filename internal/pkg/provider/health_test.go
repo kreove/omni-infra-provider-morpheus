@@ -17,18 +17,28 @@ import (
 	"time"
 
 	"github.com/cosi-project/runtime/pkg/controller"
+	"github.com/cosi-project/runtime/pkg/state"
+	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
+	"github.com/cosi-project/runtime/pkg/state/impl/namespaced"
+	"github.com/siderolabs/omni/client/api/omni/specs"
+	"github.com/siderolabs/omni/client/pkg/omni/resources/infra"
+	"github.com/siderolabs/omni/client/pkg/omni/resources/omni"
 	"go.uber.org/zap"
+
+	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/data"
+	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/meta"
 )
 
 // checkServer stands in for Morpheus's monitoring check and check group
 // endpoints, and records every write so a test can assert on what was sent.
 type checkServer struct {
-	mu     sync.Mutex
-	checks []map[string]any // GET /api/monitoring/checks result, before name filtering
-	groups []map[string]any // GET /api/monitoring/groups result
-	nextID int
-	writes []string
-	bodies map[string]map[string]any // last body per "METHOD path"
+	mu        sync.Mutex
+	checks    []map[string]any // GET /api/monitoring/checks result, before name filtering
+	groups    []map[string]any // GET /api/monitoring/groups result
+	instances []map[string]any // GET /api/instances result, before name filtering
+	nextID    int
+	writes    []string
+	bodies    map[string]map[string]any // last body per "METHOD path"
 }
 
 func newCheckServer(t *testing.T) (*checkServer, *Provisioner) {
@@ -69,6 +79,8 @@ func (s *checkServer) handle(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"success": true, "check": map[string]any{"id": id}})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/monitoring/groups":
 		json.NewEncoder(w).Encode(map[string]any{"checkGroups": s.groups})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/instances":
+		json.NewEncoder(w).Encode(map[string]any{"instances": s.instances})
 	default:
 		json.NewEncoder(w).Encode(map[string]any{"success": true})
 	}
@@ -227,6 +239,29 @@ func TestEnsureHealthCheckWaitsForAnAddress(t *testing.T) {
 	}
 }
 
+func TestHealthCheckEnabledFallsBackToTheProviderDefault(t *testing.T) {
+	on, off := true, false
+
+	for _, tc := range []struct {
+		name         string
+		value        *bool
+		providerWide bool
+		want         bool
+	}{
+		{"unset, default off", nil, false, false},
+		{"unset, default on", nil, true, true},
+		{"explicit on beats default off", &on, false, true},
+		{"explicit off beats default on", &off, true, false},
+	} {
+		p := NewProvisioner(nil, nil, "")
+		p.SetHealthCheckDefault(tc.providerWide)
+
+		if got := p.healthCheckEnabled(data.Data{HealthCheck: tc.value}); got != tc.want {
+			t.Errorf("%s: healthCheckEnabled() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // A cluster without the guest agent never gives Morpheus an address. That
 // costs the machine its health check, never its provisioning.
 func TestEnsureHealthCheckGivesUpWithoutAnAddress(t *testing.T) {
@@ -281,5 +316,104 @@ func TestRemoveHealthCheckDeletesOnlyExactMatches(t *testing.T) {
 
 	if want := []string{"DELETE /api/monitoring/checks/" + strconv.Itoa(79)}; !slices.Equal(s.wrote(), want) {
 		t.Errorf("writes = %v, want %v", s.wrote(), want)
+	}
+}
+
+// machineRequest stores a machine request, and its status at the given stage,
+// in st as Omni would.
+func machineRequest(t *testing.T, st state.State, id, providerID, providerData string, stage specs.MachineRequestStatusSpec_Stage) {
+	t.Helper()
+
+	request := infra.NewMachineRequest(id)
+	request.Metadata().Labels().Set(omni.LabelInfraProviderID, providerID)
+	request.TypedSpec().Value.ProviderData = providerData
+
+	if err := st.Create(t.Context(), request); err != nil {
+		t.Fatalf("failed to create machine request %s: %v", id, err)
+	}
+
+	status := infra.NewMachineRequestStatus(id)
+	status.TypedSpec().Value.Stage = stage
+
+	if err := st.Create(t.Context(), status); err != nil {
+		t.Fatalf("failed to create machine request status %s: %v", id, err)
+	}
+}
+
+func runningInstanceJSON(id int, name, address string) map[string]any {
+	return map[string]any{
+		"id": id, "name": name, "status": instanceStatusRunning,
+		"connectionInfo": []map[string]any{{"ip": address}},
+	}
+}
+
+// Machines created before health_check existed carry a copy of their Machine
+// Class from back then, without the field. With the provider default on they
+// get a check; a machine whose class turned checks off explicitly does not,
+// and neither does one that is still provisioning or belongs to another
+// provider.
+func TestSyncHealthChecksBackfillsProvisionedMachines(t *testing.T) {
+	s, p := newCheckServer(t)
+	p.SetHealthCheckDefault(true)
+
+	s.instances = []map[string]any{
+		runningInstanceJSON(450, "old-machine", "10.2.110.216"),
+		runningInstanceJSON(451, "opted-out", "10.2.110.215"),
+		runningInstanceJSON(452, "still-provisioning", "10.2.110.214"),
+		runningInstanceJSON(453, "not-ours", "10.2.110.213"),
+	}
+	s.groups = []map[string]any{{"id": 55, "instance": map[string]any{"id": 450}, "checks": []int{56}}}
+
+	st := state.WrapCore(namespaced.NewState(inmem.Build))
+
+	machineRequest(t, st, "old-machine", meta.ProviderID, "cloud:\n  name: hvm\n", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "opted-out", meta.ProviderID, "health_check: false\n", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "still-provisioning", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONING)
+	machineRequest(t, st, "not-ours", "xoa", "", specs.MachineRequestStatusSpec_PROVISIONED)
+
+	if err := p.syncHealthChecks(t.Context(), zap.NewNop(), st); err != nil {
+		t.Fatalf("syncHealthChecks() = %v", err)
+	}
+
+	if want := []string{"POST /api/monitoring/checks", "PUT /api/monitoring/groups/55"}; !slices.Equal(s.wrote(), want) {
+		t.Fatalf("writes = %v, want only old-machine's check and group", s.wrote())
+	}
+
+	check := s.body("POST /api/monitoring/checks")["check"].(map[string]any)
+	if check["name"] != "old-machine talos-apid" {
+		t.Errorf("created check %v, want old-machine's", check["name"])
+	}
+}
+
+func TestSyncHealthChecksSkipsEverythingWithTheDefaultOff(t *testing.T) {
+	s, p := newCheckServer(t)
+	s.instances = []map[string]any{runningInstanceJSON(450, "old-machine", "10.2.110.216")}
+
+	st := state.WrapCore(namespaced.NewState(inmem.Build))
+	machineRequest(t, st, "old-machine", meta.ProviderID, "cloud:\n  name: hvm\n", specs.MachineRequestStatusSpec_PROVISIONED)
+
+	if err := p.syncHealthChecks(t.Context(), zap.NewNop(), st); err != nil {
+		t.Fatalf("syncHealthChecks() = %v", err)
+	}
+
+	if got := s.wrote(); len(got) != 0 {
+		t.Errorf("writes = %v, want none", got)
+	}
+}
+
+// One machine Morpheus cannot handle must not stop the pass for the rest.
+func TestSyncHealthChecksCarriesOnPastAFailure(t *testing.T) {
+	s, p := newCheckServer(t)
+	p.SetHealthCheckDefault(true)
+
+	s.instances = []map[string]any{runningInstanceJSON(450, "talos-1", "10.2.110.216")}
+	// Two checks with the machine's name is an error for that machine.
+	s.checks = []map[string]any{{"id": 79, "name": "talos-1 talos-apid"}, {"id": 80, "name": "talos-1 talos-apid"}}
+
+	st := state.WrapCore(namespaced.NewState(inmem.Build))
+	machineRequest(t, st, "talos-1", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+
+	if err := p.syncHealthChecks(t.Context(), zap.NewNop(), st); err != nil {
+		t.Fatalf("syncHealthChecks() = %v, want per-machine failures logged, not returned", err)
 	}
 }

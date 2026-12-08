@@ -11,8 +11,18 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cosi-project/runtime/pkg/resource"
+	"github.com/cosi-project/runtime/pkg/safe"
+	"github.com/cosi-project/runtime/pkg/state"
+	"github.com/siderolabs/omni/client/api/omni/specs"
 	"github.com/siderolabs/omni/client/pkg/infra/provision"
+	"github.com/siderolabs/omni/client/pkg/omni/resources/infra"
+	"github.com/siderolabs/omni/client/pkg/omni/resources/omni"
 	"go.uber.org/zap"
+	"go.yaml.in/yaml/v4"
+
+	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/data"
+	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/meta"
 )
 
 const (
@@ -34,6 +44,10 @@ const (
 	healthCheckAddressGracePeriod = 10 * time.Minute
 
 	healthCheckSuffix = " talos-apid"
+
+	// healthCheckSyncInterval is how often provisioned machines' checks are
+	// brought up to date. Each pass costs a few Morpheus reads per machine.
+	healthCheckSyncInterval = 5 * time.Minute
 )
 
 // healthCheckName names a machine's health check. The name is how the check is
@@ -67,49 +81,64 @@ func buildHealthCheckPayload(machine, address string) map[string]any {
 	}
 }
 
-// ensureHealthCheck gives a running machine a health check the Morpheus
-// appliance runs itself, and makes it the only check in the instance's check
-// group.
+// ensureHealthCheck is the provisioning step's half of health checks: it holds
+// a new machine's request open, for a while, until Morpheus knows the address
+// the check needs.
+//
+// Omni never runs a provisioning step again once a machine is provisioned, so
+// everything after that -- a machine whose address arrived late, an address
+// that changed, a machine created before health checks existed -- is left to
+// syncHealthChecks.
+func (p *Provisioner) ensureHealthCheck(ctx context.Context, logger *zap.Logger, machine string, instance *Instance) error {
+	applied, err := p.applyHealthCheck(ctx, logger, machine, instance)
+	if err != nil || applied {
+		return err
+	}
+
+	if !instance.DateCreated.IsZero() && time.Since(instance.DateCreated) < healthCheckAddressGracePeriod {
+		logger.Info(
+			"waiting for Morpheus to learn the machine's address for its health check",
+			zap.String("name", instance.Name),
+			zap.Int("id", instance.ID),
+		)
+
+		return provision.NewRetryInterval(30 * time.Second)
+	}
+
+	logger.Warn(
+		"Morpheus does not know the machine's address, so it has no health check yet; "+
+			"add the siderolabs/qemu-guest-agent extension to the cluster",
+		zap.String("name", instance.Name),
+		zap.Int("id", instance.ID),
+	)
+
+	return nil
+}
+
+// applyHealthCheck gives a machine a health check the Morpheus appliance runs
+// itself, and makes it the only check in the instance's check group. It
+// reports false, and does nothing, when Morpheus does not know the machine's
+// address.
 //
 // Morpheus creates an agent check for every VM it provisions, and only the
 // Morpheus agent can run it. Talos cannot run the agent, so that check never
 // runs and the instance's Health stays Unknown -- for as long as the check is
 // in the group, whatever else is added beside it. It is taken out of the group,
 // not deleted, since it belongs to the instance and goes when the instance does.
-//
-// It runs on every reconcile, so a check whose address has gone stale is
-// corrected, and a cluster that gains the guest agent later gets its checks.
-func (p *Provisioner) ensureHealthCheck(ctx context.Context, logger *zap.Logger, machine string, instance *Instance) error {
+func (p *Provisioner) applyHealthCheck(ctx context.Context, logger *zap.Logger, machine string, instance *Instance) (bool, error) {
 	address := instance.IPAddress()
 	if address == "" {
-		if !instance.DateCreated.IsZero() && time.Since(instance.DateCreated) < healthCheckAddressGracePeriod {
-			logger.Info(
-				"waiting for Morpheus to learn the machine's address for its health check",
-				zap.String("name", instance.Name),
-				zap.Int("id", instance.ID),
-			)
-
-			return provision.NewRetryInterval(30 * time.Second)
-		}
-
-		logger.Warn(
-			"Morpheus does not know the machine's address, so it has no health check; "+
-				"add the siderolabs/qemu-guest-agent extension to the cluster",
-			zap.String("name", instance.Name),
-			zap.Int("id", instance.ID),
-		)
-
-		return nil
+		return false, nil
 	}
 
 	check, err := p.syncHealthCheck(ctx, logger, machine, address)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	group, err := p.client.FindCheckGroupForInstance(ctx, instance)
 	if err != nil {
-		return fmt.Errorf("failed to find the check group for Morpheus instance %q: %w", instance.Name, err)
+		return false, fmt.Errorf("failed to find the check group for Morpheus instance %q: %w", instance.Name, err)
 	}
 
 	if group == nil {
@@ -122,15 +151,15 @@ func (p *Provisioner) ensureHealthCheck(ctx context.Context, logger *zap.Logger,
 			zap.Int("id", instance.ID),
 		)
 
-		return nil
+		return true, nil
 	}
 
 	if slices.Equal(group.Checks, []int{check.ID}) {
-		return nil
+		return true, nil
 	}
 
 	if err = p.client.SetCheckGroupChecks(ctx, group.ID, []int{check.ID}); err != nil {
-		return fmt.Errorf("failed to set the health check on Morpheus instance %q: %w", instance.Name, err)
+		return false, fmt.Errorf("failed to set the health check on Morpheus instance %q: %w", instance.Name, err)
 	}
 
 	logger.Info(
@@ -141,7 +170,95 @@ func (p *Provisioner) ensureHealthCheck(ctx context.Context, logger *zap.Logger,
 		zap.Ints("replaced_checks", group.Checks),
 	)
 
-	return nil
+	return true, nil
+}
+
+// RunHealthCheckSync keeps provisioned machines' health checks in place until
+// ctx is done.
+//
+// st is an Omni state readable by this provider's service account. It is
+// separate from the infra provider runtime's own, which is not exposed.
+func (p *Provisioner) RunHealthCheckSync(ctx context.Context, logger *zap.Logger, st state.State) {
+	ticker := time.NewTicker(healthCheckSyncInterval)
+	defer ticker.Stop()
+
+	for {
+		if err := p.syncHealthChecks(ctx, logger, st); err != nil && ctx.Err() == nil {
+			logger.Warn("failed to sync Morpheus health checks", zap.Error(err))
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// syncHealthChecks makes one pass over this provider's provisioned machines,
+// applying health checks where they are enabled and Morpheus knows the
+// machine's address.
+//
+// Provisioning applies a check once, at creation. This pass is what reaches a
+// machine afterwards: one created before health checks existed, one whose
+// guest agent came up after provisioning gave up waiting, or one whose
+// address has changed. A failure on one machine is logged and the pass moves
+// on, so a single broken VM cannot hold the rest back.
+func (p *Provisioner) syncHealthChecks(ctx context.Context, logger *zap.Logger, st state.State) error {
+	byProvider := state.WithLabelQuery(resource.LabelEqual(omni.LabelInfraProviderID, meta.ProviderID))
+
+	requests, err := safe.ReaderListAll[*infra.MachineRequest](ctx, st, byProvider)
+	if err != nil {
+		return fmt.Errorf("failed to list machine requests: %w", err)
+	}
+
+	statuses, err := safe.ReaderListAll[*infra.MachineRequestStatus](ctx, st)
+	if err != nil {
+		return fmt.Errorf("failed to list machine request statuses: %w", err)
+	}
+
+	provisioned := map[string]bool{}
+
+	for status := range statuses.All() {
+		provisioned[status.Metadata().ID()] = status.TypedSpec().Value.Stage == specs.MachineRequestStatusSpec_PROVISIONED
+	}
+
+	for request := range requests.All() {
+		machine := request.Metadata().ID()
+
+		// Requests still provisioning are the provisioning step's to handle.
+		if !provisioned[machine] {
+			continue
+		}
+
+		var providerData data.Data
+		if err = yaml.Unmarshal([]byte(request.TypedSpec().Value.ProviderData), &providerData); err != nil {
+			logger.Warn("failed to read provider data for a health check", zap.String("name", machine), zap.Error(err))
+
+			continue
+		}
+
+		if !p.healthCheckEnabled(providerData) {
+			continue
+		}
+
+		instance, findErr := p.findInstance(ctx, machine)
+		if findErr != nil {
+			logger.Warn("failed to look up the machine for its health check", zap.String("name", machine), zap.Error(findErr))
+
+			continue
+		}
+
+		if instance == nil || instance.Status != instanceStatusRunning {
+			continue
+		}
+
+		if _, err = p.applyHealthCheck(ctx, logger, machine, instance); err != nil {
+			logger.Warn("failed to apply the machine's health check", zap.String("name", machine), zap.Error(err))
+		}
+	}
+
+	return ctx.Err()
 }
 
 // syncHealthCheck creates the machine's check, or points an existing one at
