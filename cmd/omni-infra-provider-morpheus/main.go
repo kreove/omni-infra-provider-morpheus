@@ -15,12 +15,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/siderolabs/omni/client/pkg/client"
+	"github.com/siderolabs/omni/client/pkg/client/omni"
 	"github.com/siderolabs/omni/client/pkg/infra"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -52,6 +55,7 @@ var cfg struct {
 	omniInsecureSkipVerify bool
 	nocloudBindAddress     string
 	nocloudURL             string
+	healthCheckDefault     bool
 }
 
 var rootCmd = &cobra.Command{
@@ -119,6 +123,7 @@ var rootCmd = &cobra.Command{
 		}
 
 		provisioner := provider.NewProvisioner(morpheusClient, nocloudServer, cfg.nocloudURL)
+		provisioner.SetHealthCheckDefault(cfg.healthCheckDefault)
 
 		infrastructureProvider, err := infra.NewProvider(
 			meta.ProviderID,
@@ -146,7 +151,23 @@ var rootCmd = &cobra.Command{
 			zap.String("version", version),
 			zap.String("provider_id", meta.ProviderID),
 			zap.String("morpheus_endpoint", cfg.morpheusEndpoint),
+			zap.Bool("health_check_default", cfg.healthCheckDefault),
 		)
+
+		// The infra provider runtime keeps its Omni client to itself, so the
+		// health check sync gets its own, built the way the runtime builds
+		// its: the same options, identified as this provider.
+		omniClient, err := client.New(cfg.omniAPIEndpoint, append(
+			slices.Clone(clientOptions),
+			client.WithOmniClientOptions(omni.WithProviderID(meta.ProviderID)),
+		)...)
+		if err != nil {
+			return fmt.Errorf("failed to create the Omni client for health checks: %w", err)
+		}
+
+		defer omniClient.Close() //nolint:errcheck
+
+		go provisioner.RunHealthCheckSync(cmd.Context(), logger, omniClient.Omni().State())
 
 		return infrastructureProvider.Run(
 			cmd.Context(),
@@ -396,4 +417,19 @@ func init() {
 		"base URL provisioned machines fetch their Talos config from, e.g. http://10.0.0.5:9080 -- "+
 			"must be reachable from the machines' network (defaults to NOCLOUD_SERVER_URL)",
 	)
+	rootCmd.Flags().BoolVar(
+		&cfg.healthCheckDefault,
+		"health-check-default",
+		envBool("HEALTH_CHECK_DEFAULT"),
+		"give a Morpheus health check to machines whose provider data does not set health_check, "+
+			"which includes every machine created before the field existed (defaults to HEALTH_CHECK_DEFAULT)",
+	)
+}
+
+// envBool reads a boolean environment variable. Anything strconv.ParseBool
+// does not accept counts as false.
+func envBool(name string) bool {
+	value, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
+
+	return err == nil && value
 }

@@ -50,6 +50,25 @@ type Provisioner struct {
 	nocloudServer  *nocloud.Server
 	nocloudBaseURL string
 	imageBuilds    sync.Map
+
+	// healthCheckDefault applies to machines whose provider data does not set
+	// health_check.
+	healthCheckDefault bool
+}
+
+// SetHealthCheckDefault sets whether machines whose provider data does not set
+// health_check get a Morpheus health check.
+func (p *Provisioner) SetHealthCheckDefault(enabled bool) {
+	p.healthCheckDefault = enabled
+}
+
+// healthCheckEnabled reports whether a machine gets a Morpheus health check.
+func (p *Provisioner) healthCheckEnabled(providerData data.Data) bool {
+	if providerData.HealthCheck != nil {
+		return *providerData.HealthCheck
+	}
+
+	return p.healthCheckDefault
 }
 
 // NewProvisioner creates a Morpheus provisioner.
@@ -148,7 +167,7 @@ func (p *Provisioner) ProvisionSteps() []provision.Step[*resources.Machine] {
 				return err
 			}
 
-			if !providerData.HealthCheck {
+			if !p.healthCheckEnabled(providerData) {
 				return nil
 			}
 

@@ -19,6 +19,7 @@ The provider is configured with environment variables or the equivalent flags. F
 | | `--insecure-skip-verify` | no | `false` | Skip Omni TLS verification |
 | `NOCLOUD_SERVER_URL` | `--nocloud-server-url` | in practice | | Base URL machines fetch their Talos config from |
 | `NOCLOUD_SERVER_BIND_ADDRESS` | `--nocloud-server-bind-address` | no | `:9080` | Address the NoCloud server listens on |
+| `HEALTH_CHECK_DEFAULT` | `--health-check-default` | no | `false` | Health check for machines whose provider data does not set `health_check` — see [Machines created before the switch](#machines-created-before-the-switch) |
 
 > [!NOTE]
 > The provider has no Image Factory setting. Omni resolves the installation medium and hands the provider a URL, so the factory — including a self-hosted or authenticated one — is configured in Omni, not here.
@@ -94,7 +95,7 @@ plan:
 | `cores` | int | no | `0` | Core count override; `0` uses the plan |
 | `memory` | int | no | `0` | RAM override in MiB; `0` uses the plan |
 | `disk_size` | int | no | `0` | Boot disk override in GiB; `0` uses the plan |
-| `health_check` | bool | no | `false` | Report each VM's Health in Morpheus with a check the appliance runs — see [Health in Morpheus](#health-in-morpheus) |
+| `health_check` | bool | no | provider's `HEALTH_CHECK_DEFAULT` | Report each VM's Health in Morpheus with a check the appliance runs — see [Health in Morpheus](#health-in-morpheus) |
 
 A `ref` is:
 
@@ -190,7 +191,9 @@ Set `health_check: true` and the provider gives each machine a check the applian
 - a **socket check** named `<machine> talos-apid`, opening a TCP connection to the Talos API (`50000`) once a minute — apid answers from early boot, maintenance mode included, so this says the OS is up, not that Kubernetes is;
 - made the **only** check in the instance's check group. The agent check is taken out of the group, not deleted. While it stays in, Health stays Unknown whatever else is beside it.
 
-Incidents and severity match the agent check it replaces, so a machine that stops answering raises a critical incident — including a reboot during a Talos upgrade, if it outlasts the recheck. The check follows the machine's address if it changes and is deleted when the machine is deprovisioned.
+Incidents and severity match the agent check it replaces, so a machine that stops answering raises a critical incident — including a reboot during a Talos upgrade, if it outlasts the recheck. The check is deleted when the machine is deprovisioned.
+
+Checks are applied when a machine is provisioned, and again every five minutes for every provisioned machine. Omni never revisits a machine once it is provisioned, so the periodic pass is what reaches a machine whose address appeared late, a machine whose address changed, and machines created before the switch.
 
 **It needs the QEMU guest agent.** A socket check needs an address, and Morpheus learns a VM's address from the QEMU guest agent; without it every Talos VM reports `0.0.0.0`. Add the `siderolabs/qemu-guest-agent` extension to the cluster in Omni — it is a cluster setting, not a Machine Class one:
 
@@ -200,7 +203,20 @@ systemExtensions:
   - siderolabs/qemu-guest-agent
 ```
 
-Provisioning waits up to ten minutes after a VM is created for its address to appear. If it does not, the machine finishes provisioning without a health check and the provider logs a warning naming the extension.
+Provisioning waits up to ten minutes after a VM is created for its address to appear. If it does not, the machine finishes provisioning without a health check and the provider logs a warning naming the extension; the periodic pass adds the check once the address appears.
+
+#### Machines created before the switch
+
+Omni copies the Machine Class into each Machine Request when the request is created, and never updates the copy. A machine created before `health_check` existed therefore has no `health_check` in its provider data, whatever its Machine Class says today — and replacing every VM to fix that would be a heavy price.
+
+So an unset `health_check` falls back to the provider-wide `HEALTH_CHECK_DEFAULT`. Set it to `true` to give those machines checks without replacing them:
+
+```bash
+# in deploy/.env
+HEALTH_CHECK_DEFAULT=true
+```
+
+A Machine Class that sets `health_check` explicitly, either way, wins over the default.
 
 Without the guest agent, Morpheus also holds a *VM Guest Agent Not Responding* alarm open on every Talos VM, and while it is open Health shows Warning even with a passing check. Installing the agent has been seen to clear it, but not on every VM — see [Troubleshooting](troubleshooting.md#health-stays-warning).
 

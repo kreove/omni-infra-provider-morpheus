@@ -156,7 +156,11 @@ These apply with `health_check: true`; see [Configuration](configuration.md#heal
 
 ### Health stays Unknown
 
-The agent check Morpheus created is still in the instance's check group, or the provider never added its own check. Look for the provider's warning in its log:
+The agent check Morpheus created is still in the instance's check group, or the provider never added its own check. The provider revisits every provisioned machine every five minutes, so allow that long after fixing a cause.
+
+A machine created before `health_check` existed gets no check unless the provider runs with `HEALTH_CHECK_DEFAULT=true`: its Machine Request still holds the Machine Class as it was then. See [Machines created before the switch](configuration.md#machines-created-before-the-switch).
+
+Otherwise, look for the provider's warning in its log:
 
 - *"Morpheus does not know the machine's address"* — the VM has no QEMU guest agent, so its address in Morpheus is `0.0.0.0`. Add `siderolabs/qemu-guest-agent` to the cluster in Omni.
 - *"Morpheus has no check group for the instance"* — the socket check exists and runs, but nothing ties it to the instance's Health.
