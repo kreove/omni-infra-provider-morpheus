@@ -24,6 +24,7 @@ import (
 	"github.com/siderolabs/omni/client/pkg/omni/resources/infra"
 	"github.com/siderolabs/omni/client/pkg/omni/resources/omni"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/data"
 	"github.com/kreove/omni-infra-provider-morpheus/internal/pkg/provider/meta"
@@ -39,6 +40,9 @@ type checkServer struct {
 	nextID    int
 	writes    []string
 	bodies    map[string]map[string]any // last body per "METHOD path"
+	// rejectToken answers every request as Morpheus does a dead token.
+	rejectToken bool
+	requests    int
 }
 
 func newCheckServer(t *testing.T) (*checkServer, *Provisioner) {
@@ -60,6 +64,15 @@ func newCheckServer(t *testing.T) (*checkServer, *Provisioner) {
 func (s *checkServer) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.requests++
+
+	if s.rejectToken {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]any{"error": "invalid_token", "error_description": "Invalid access token"})
+
+		return
+	}
 
 	if r.Method != http.MethodGet {
 		key := r.Method + " " + r.URL.Path
@@ -415,5 +428,74 @@ func TestSyncHealthChecksCarriesOnPastAFailure(t *testing.T) {
 
 	if err := p.syncHealthChecks(t.Context(), zap.NewNop(), st); err != nil {
 		t.Fatalf("syncHealthChecks() = %v, want per-machine failures logged, not returned", err)
+	}
+}
+
+// A dead token fails every machine the same way. The pass stops at the first
+// and reports it once, instead of logging the same 401 for every machine.
+func TestSyncHealthChecksStopsWhenMorpheusRejectsTheToken(t *testing.T) {
+	s, p := newCheckServer(t)
+	p.SetHealthCheckDefault(true)
+	s.rejectToken = true
+
+	st := state.WrapCore(namespaced.NewState(inmem.Build))
+	machineRequest(t, st, "talos-1", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "talos-2", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "talos-3", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+
+	core, logs := observer.New(zap.InfoLevel)
+
+	err := p.syncHealthChecks(t.Context(), zap.New(core), st)
+	if !isUnauthorized(err) || !strings.Contains(err.Error(), "MORPHEUS_TOKEN") {
+		t.Fatalf("syncHealthChecks() = %v, want a credentials error naming MORPHEUS_TOKEN", err)
+	}
+
+	s.mu.Lock()
+	requests := s.requests
+	s.mu.Unlock()
+
+	if requests != 1 {
+		t.Errorf("made %d Morpheus requests, want 1: the pass should stop at the first rejection", requests)
+	}
+
+	if logs.Len() != 0 {
+		t.Errorf("logged %d entries, want none: the caller logs the returned error once", logs.Len())
+	}
+}
+
+func TestSyncHealthChecksLogsASummary(t *testing.T) {
+	s, p := newCheckServer(t)
+	p.SetHealthCheckDefault(true)
+
+	s.instances = []map[string]any{
+		runningInstanceJSON(450, "with-address", "10.2.110.216"),
+		runningInstanceJSON(451, "no-address", "0.0.0.0"),
+	}
+	s.groups = []map[string]any{{"id": 55, "instance": map[string]any{"id": 450}, "checks": []int{56}}}
+
+	st := state.WrapCore(namespaced.NewState(inmem.Build))
+	machineRequest(t, st, "with-address", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "no-address", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "opted-out", meta.ProviderID, "health_check: false\n", specs.MachineRequestStatusSpec_PROVISIONED)
+	machineRequest(t, st, "gone", meta.ProviderID, "", specs.MachineRequestStatusSpec_PROVISIONED)
+
+	core, logs := observer.New(zap.InfoLevel)
+
+	if err := p.syncHealthChecks(t.Context(), zap.New(core), st); err != nil {
+		t.Fatalf("syncHealthChecks() = %v", err)
+	}
+
+	summaries := logs.FilterMessage("synced Morpheus health checks").All()
+	if len(summaries) != 1 {
+		t.Fatalf("logged %d summaries, want 1", len(summaries))
+	}
+
+	got := summaries[0].ContextMap()
+	for field, want := range map[string]int64{
+		"machines": 4, "enabled": 3, "checked": 1, "no_address": 1, "not_running": 1, "failed": 0,
+	} {
+		if got[field] != want {
+			t.Errorf("summary %s = %v, want %d", field, got[field], want)
+		}
 	}
 }

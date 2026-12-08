@@ -203,7 +203,13 @@ func (p *Provisioner) RunHealthCheckSync(ctx context.Context, logger *zap.Logger
 // machine afterwards: one created before health checks existed, one whose
 // guest agent came up after provisioning gave up waiting, or one whose
 // address has changed. A failure on one machine is logged and the pass moves
-// on, so a single broken VM cannot hold the rest back.
+// on, so a single broken VM cannot hold the rest back -- unless Morpheus
+// rejected the provider's credentials, which no other machine would get past
+// either. That ends the pass with one error rather than one warning per
+// machine, which with a dead token was 27 identical warnings every five
+// minutes.
+//
+// Each pass that runs to the end logs one summary line.
 func (p *Provisioner) syncHealthChecks(ctx context.Context, logger *zap.Logger, st state.State) error {
 	byProvider := state.WithLabelQuery(resource.LabelEqual(omni.LabelInfraProviderID, meta.ProviderID))
 
@@ -223,6 +229,8 @@ func (p *Provisioner) syncHealthChecks(ctx context.Context, logger *zap.Logger, 
 		provisioned[status.Metadata().ID()] = status.TypedSpec().Value.Stage == specs.MachineRequestStatusSpec_PROVISIONED
 	}
 
+	var machines, enabled, applied, noAddress, notRunning, failed int
+
 	for request := range requests.All() {
 		machine := request.Metadata().ID()
 
@@ -231,9 +239,13 @@ func (p *Provisioner) syncHealthChecks(ctx context.Context, logger *zap.Logger, 
 			continue
 		}
 
+		machines++
+
 		var providerData data.Data
 		if err = yaml.Unmarshal([]byte(request.TypedSpec().Value.ProviderData), &providerData); err != nil {
 			logger.Warn("failed to read provider data for a health check", zap.String("name", machine), zap.Error(err))
+
+			failed++
 
 			continue
 		}
@@ -242,23 +254,67 @@ func (p *Provisioner) syncHealthChecks(ctx context.Context, logger *zap.Logger, 
 			continue
 		}
 
+		enabled++
+
 		instance, findErr := p.findInstance(ctx, machine)
 		if findErr != nil {
+			if isUnauthorized(findErr) {
+				return errMorpheusCredentials(findErr)
+			}
+
 			logger.Warn("failed to look up the machine for its health check", zap.String("name", machine), zap.Error(findErr))
+
+			failed++
 
 			continue
 		}
 
 		if instance == nil || instance.Status != instanceStatusRunning {
+			notRunning++
+
 			continue
 		}
 
-		if _, err = p.applyHealthCheck(ctx, logger, machine, instance); err != nil {
-			logger.Warn("failed to apply the machine's health check", zap.String("name", machine), zap.Error(err))
+		ok, applyErr := p.applyHealthCheck(ctx, logger, machine, instance)
+
+		switch {
+		case applyErr != nil && isUnauthorized(applyErr):
+			return errMorpheusCredentials(applyErr)
+		case applyErr != nil:
+			logger.Warn("failed to apply the machine's health check", zap.String("name", machine), zap.Error(applyErr))
+
+			failed++
+		case ok:
+			applied++
+		default:
+			noAddress++
 		}
 	}
 
-	return ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+
+	logger.Info(
+		"synced Morpheus health checks",
+		zap.Int("machines", machines),
+		zap.Int("enabled", enabled),
+		zap.Int("checked", applied),
+		zap.Int("no_address", noAddress),
+		zap.Int("not_running", notRunning),
+		zap.Int("failed", failed),
+	)
+
+	return nil
+}
+
+// errMorpheusCredentials says what to fix when Morpheus rejects the provider.
+func errMorpheusCredentials(err error) error {
+	return fmt.Errorf(
+		"Morpheus rejected the provider's credentials, so no health checks were synced; "+
+			"check MORPHEUS_TOKEN, or MORPHEUS_USERNAME and MORPHEUS_PASSWORD: %w",
+		err,
+	)
 }
 
 // syncHealthCheck creates the machine's check, or points an existing one at
