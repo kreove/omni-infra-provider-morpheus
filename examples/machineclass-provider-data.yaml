@@ -42,6 +42,11 @@ architecture: amd64
 # nocloud raw.xz and have the provider decompress it before upload.
 image_format: qcow2
 
+# Optional: report each VM's Health in Morpheus with a TCP check on the Talos
+# API, run by the appliance. Needs the siderolabs/qemu-guest-agent extension on
+# the cluster in Omni, so Morpheus knows the VM's address.
+#health_check: true
+
 # Optional: skip the Image Factory download entirely and provision from a
 # virtual image that already exists in Morpheus.
 #image:

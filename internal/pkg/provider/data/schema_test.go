@@ -162,6 +162,7 @@ func TestOptionalFieldsSayTheyAreOptional(t *testing.T) {
 		"resource_pool.id", "resource_pool.name",
 		"image.id", "image.name",
 		"os_type",
+		"health_check",
 	} {
 		parts := strings.SplitN(path, ".", 2)
 

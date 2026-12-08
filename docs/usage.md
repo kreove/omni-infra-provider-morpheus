@@ -64,6 +64,7 @@ Errors are also returned to Omni and shown on the Machine Request, so you do not
 | --- | --- | --- |
 | Instance | The Omni Machine Request ID | Deleted on deprovision |
 | Virtual image | `omni-talos-<hash>` | Retained and shared |
+| Monitoring check | `<Machine Request ID> talos-apid`, only with `health_check` | Deleted on deprovision |
 
 Instances are labelled `omni-managed`, so Omni-managed VMs can be told apart from hand-built ones.
 

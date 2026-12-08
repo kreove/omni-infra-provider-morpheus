@@ -121,6 +121,19 @@ The one thing readiness is *not* allowed to be lenient about is the file itself.
 
 The Talos nocloud image boots under both BIOS and UEFI, so `uefi` is left unset by default and the platform default applies. A machine has booted and joined under the MVM default with `uefi` unset. If VMs power on and immediately halt without console output, set `uefi: true` (or `false`) explicitly.
 
+### 7. Health without the agent (exercised by hand)
+
+Morpheus creates a `vmCheck` for every VM and puts it in a check group tied to the instance; the instance's Health is the group's health. The `vmCheck` is run by the Morpheus agent, so on Talos it never runs and Health stays Unknown. The Morpheus agent itself cannot be installed: Morpheus delivers it over SSH, cloud-init `runcmd` or VMware Tools, and Talos supports none of them.
+
+What was exercised, against a live MVM appliance, on one machine:
+
+- With `siderolabs/qemu-guest-agent` on the cluster, the server's `guestAgentStatus` went from `disconnected` to `connected`, and the VM's address appeared on the instance, server and interface records. Before, all of them read `0.0.0.0` or null.
+- A `socketCheck` to that address on port `50000` ran from the appliance and passed (`Socket Connected`).
+- Added *beside* the `vmCheck`, it left the group Unknown through four runs. As the group's only check, the group went to Warning, then to healthy once the VM's *VM Guest Agent Not Responding* alarm was gone.
+- Replacing a check's `config` alone reset `createIncident` to its default, so the provider always sends the whole check.
+
+`health_check` automates that. It has been unit-tested; the provider-driven path has not yet been run against a live appliance.
+
 ## Supported
 
 | | |

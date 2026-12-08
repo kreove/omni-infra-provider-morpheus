@@ -142,6 +142,29 @@ func (p *Provisioner) ProvisionSteps() []provision.Step[*resources.Machine] {
 
 			return p.syncMachine(ctx, logger, pctx, providerData)
 		}),
+		provision.NewStep("ensureHealthCheck", func(ctx context.Context, logger *zap.Logger, pctx provision.Context[*resources.Machine]) error {
+			providerData, err := unmarshalProviderData(pctx)
+			if err != nil {
+				return err
+			}
+
+			if !providerData.HealthCheck {
+				return nil
+			}
+
+			instance, err := p.findInstance(ctx, pctx.GetRequestID())
+			if err != nil {
+				return err
+			}
+
+			// syncMachine has just seen it running; gone now means it is being
+			// removed, which deprovision handles.
+			if instance == nil {
+				return nil
+			}
+
+			return p.ensureHealthCheck(ctx, logger, pctx.GetRequestID(), instance)
+		}),
 	}
 }
 
@@ -528,6 +551,12 @@ func (p *Provisioner) Deprovision(
 ) error {
 	if p.nocloudEnabled() && state != nil && state.TypedSpec().Value.ConfigToken != "" {
 		p.nocloudServer.Forget(state.TypedSpec().Value.ConfigToken)
+	}
+
+	// First, while the instance still exists: a check left behind keeps
+	// probing an address DHCP will hand to some other machine.
+	if err := p.removeHealthCheck(ctx, logger, machineRequest.Metadata().ID()); err != nil {
+		return err
 	}
 
 	instance, err := p.resolveInstanceForRemoval(ctx, state, machineRequest.Metadata().ID())

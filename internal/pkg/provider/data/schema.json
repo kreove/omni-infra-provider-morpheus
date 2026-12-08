@@ -179,6 +179,11 @@
       "minimum": 0,
       "default": 0,
       "description": "Optional boot disk size override in GiB. 0 uses the plan."
+    },
+    "health_check": {
+      "type": "boolean",
+      "default": false,
+      "description": "Optional. Report each VM's health in Morpheus with a TCP check on the Talos API port (50000), run by the appliance. Requires the siderolabs/qemu-guest-agent extension on the cluster, so Morpheus knows the VM's IP address."
     }
   },
   "required": [

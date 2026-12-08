@@ -150,6 +150,21 @@ If a machine missed its three-minute window — for example because the provider
 
 The provider requests `console=ttyS0,38400n8 console=tty0` as kernel arguments, with `tty0` last so it owns `/dev/console`. If the layout gives the guest no serial port and `tty0` were absent, every message after early boot would go to a device that does not exist. If the console is blank anyway, check the VM actually powered on rather than halting immediately — see the firmware note in [Compatibility](compatibility.md#6-boot-firmware-settled).
 
+## Health in Morpheus
+
+These apply with `health_check: true`; see [Configuration](configuration.md#health-in-morpheus).
+
+### Health stays Unknown
+
+The agent check Morpheus created is still in the instance's check group, or the provider never added its own check. Look for the provider's warning in its log:
+
+- *"Morpheus does not know the machine's address"* — the VM has no QEMU guest agent, so its address in Morpheus is `0.0.0.0`. Add `siderolabs/qemu-guest-agent` to the cluster in Omni.
+- *"Morpheus has no check group for the instance"* — the socket check exists and runs, but nothing ties it to the instance's Health.
+
+### Health stays Warning
+
+With a passing check, Warning comes from an open alarm on the VM, usually *VM Guest Agent Not Responding*, listed on the instance's **Monitoring → Alarms** tab. It is raised while the guest agent is missing and has been seen to stay open on some VMs after the agent connected. Acknowledge it in Morpheus once the VM's guest agent status reads connected.
+
 ## Deprovisioning problems
 
 ### A machine will not deprovision
